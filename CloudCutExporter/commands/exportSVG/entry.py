@@ -2,6 +2,7 @@
 
 import adsk.core
 import adsk.fusion
+import html
 import json
 import os
 import traceback
@@ -21,9 +22,10 @@ def _load_libs():
         return
     from ...lib import utils as _u, geometry_extractor as _g, path_converter as _p
     from ...lib import svg_builder as _s, json_builder as _j, handoff as _h
+    from ...lib import two_sided as _t
     if config.DEV_RELOAD:
         # Reload order matters: dependencies first
-        for m in (_u, _g, _p, _s, _j, _h):
+        for m in (_u, _t, _g, _p, _s, _j, _h):
             importlib.reload(m)
     utils, geometry_extractor, path_converter = _u, _g, _p
     svg_builder, json_builder, handoff = _s, _j, _h
@@ -142,6 +144,12 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                 if isinstance(entity, adsk.fusion.BRepBody):
                     body_input.addSelection(entity)
 
+            # Notes on the selected parts (pockets on both faces), filled in
+            # whenever the selection changes; hidden when there are none
+            notes_box = inputs.addTextBoxCommandInput('partNotes', '', '', 1, True)
+            notes_box.isFullWidth = True
+            _refresh_part_notes(notes_box, body_input)
+
             # Units dropdown
             units_dropdown = inputs.addDropDownCommandInput(
                 'outputUnits',
@@ -238,6 +246,37 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             app.userInterface.messageBox(
                 'Command creation failed:\n{}'.format(traceback.format_exc())
             )
+
+
+def _selected_bodies(body_input):
+    bodies = []
+    for i in range(body_input.selectionCount):
+        entity = body_input.selection(i).entity
+        if isinstance(entity, adsk.fusion.BRepBody):
+            bodies.append(entity)
+    return bodies
+
+
+def _refresh_part_notes(notes_box, body_input):
+    """Show what export will do differently for the selected parts.
+
+    Parts with pockets on both faces are laid with the busier face up and
+    their underside pockets aren't cut; say so before the user exports.
+    """
+    lines = []
+    for body in _selected_bodies(body_input):
+        try:
+            notes = geometry_extractor.part_notes(body)
+        except Exception:
+            utils.log('Part notes failed: {}'.format(traceback.format_exc()))
+            continue
+        name = body.name if body.name else body.parentComponent.name
+        for note in notes:
+            # formattedText is HTML: body names are the user's own text
+            lines.append('<b>{}</b>: {}'.format(html.escape(name), html.escape(note)))
+    notes_box.formattedText = '<br>'.join(lines)
+    notes_box.numRows = min(max(len(lines) * 2, 1), 8)
+    notes_box.isVisible = bool(lines)
 
 
 def _rebuild_thickness_dropdown(thickness_dropdown, body_input):
@@ -338,6 +377,9 @@ class InputChangedHandler(adsk.core.InputChangedEventHandler):
                 body_input = inputs.itemById('bodySelection')
                 if thickness_dropdown and body_input:
                     _rebuild_thickness_dropdown(thickness_dropdown, body_input)
+                notes_box = inputs.itemById('partNotes')
+                if notes_box and body_input:
+                    _refresh_part_notes(notes_box, body_input)
                 return
 
             if changed_input.id in ('appearanceFilter', 'thicknessFilter'):
@@ -384,6 +426,14 @@ _NO_GEOMETRY_MSG = (
 _INVALID_NAME_CHARS = '<>:"/\\|?*'
 
 
+def _skipped_text(skipped):
+    """'\n\nLeft out: ...' for bodies that can't be cut from a sheet."""
+    if not skipped:
+        return ''
+    return '\n\nLeft out:\n' + '\n'.join(
+        '  {}: {}'.format(name, reason) for name, reason in skipped)
+
+
 def _clean_export_name(name):
     """Strip characters that aren't allowed in filenames on macOS/Windows."""
     cleaned = ''.join('_' if c in _INVALID_NAME_CHARS else c for c in name)
@@ -395,18 +445,19 @@ def _thickness_tag(label):
     return label.replace(' ', '')
 
 
-def _build_groups(export_groups, output_unit, export_format):
+def _build_groups(export_groups, output_unit, export_format, skipped=None):
     """Build one document per thickness group.
 
     Returns [(label, content, component_count)] for the groups that have
-    exportable geometry, in label order.
+    exportable geometry, in label order. Bodies that can't be cut from a
+    sheet are appended to `skipped` as (name, reason).
     """
     built = []
     for label, group_bodies in sorted(export_groups.items()):
         utils.log('Building {} for thickness {} ({} bodies, {})...'.format(
             export_format.upper(), label, len(group_bodies), output_unit))
 
-        components = geometry_extractor.extract_from_bodies(group_bodies)
+        components = geometry_extractor.extract_from_bodies(group_bodies, skipped)
         if not components:
             utils.log('No exportable geometry for thickness {}, skipping.'.format(label))
             continue
@@ -425,9 +476,10 @@ def _build_groups(export_groups, output_unit, export_format):
 def _send_export(ui, doc_name, export_groups, output_unit):
     """Send to CloudCut: POST every thickness group as one handoff, then open
     the shop link in the browser, where the signed-in user claims the jobs."""
-    built = _build_groups(export_groups, output_unit, 'json')
+    skipped = []
+    built = _build_groups(export_groups, output_unit, 'json', skipped)
     if not built:
-        ui.messageBox(_NO_GEOMETRY_MSG)
+        ui.messageBox(_NO_GEOMETRY_MSG + _skipped_text(skipped))
         return
 
     files = [
@@ -491,11 +543,12 @@ def _save_export(ui, doc_name, export_groups, output_unit, export_format, built=
     except Exception:
         utils.log('Warning: debug report failed: {}'.format(traceback.format_exc()))
 
+    skipped = []
     if built is None:
-        built = _build_groups(export_groups, output_unit, export_format)
+        built = _build_groups(export_groups, output_unit, export_format, skipped)
     if not built:
-        ui.messageBox('{}\n\nA debug report was saved to:\n{}'.format(
-            _NO_GEOMETRY_MSG, all_debug_path))
+        ui.messageBox('{}{}\n\nA debug report was saved to:\n{}'.format(
+            _NO_GEOMETRY_MSG, _skipped_text(skipped), all_debug_path))
         return
 
     # One file per thickness: base_0.75in.json or base_19.05mm.json
@@ -520,6 +573,8 @@ def _save_export(ui, doc_name, export_groups, output_unit, export_format, built=
     for fp, comp_count in exported_files:
         summary_lines.append('  {} ({} components)'.format(
             os.path.basename(fp), comp_count))
+    if skipped:
+        summary_lines.append(_skipped_text(skipped).rstrip())
     summary_lines.append('\nDebug report: {}'.format(all_debug_path))
     summary_lines.append('\nOpen CloudCut to continue?')
 

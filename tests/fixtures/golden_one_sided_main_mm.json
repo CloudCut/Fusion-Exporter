@@ -1,0 +1,47 @@
+{
+  "source": {
+    "app": "fusion-direct",
+    "version": "1.5.2"
+  },
+  "exporterVersion": "1.5.2",
+  "units": "mm",
+  "stockThickness": 18.0,
+  "width": 220.0,
+  "height": 120.0,
+  "components": [
+    {
+      "name": "one_sided",
+      "sourceGuid": "token-one_sided",
+      "operations": [
+        {
+          "type": "profile",
+          "cutDepth": 18.0,
+          "paths": [
+            "M10.000,110.000 L10.000,10.000 L210.000,10.000 L210.000,110.000 L10.000,110.000 Z"
+          ],
+          "circles": []
+        },
+        {
+          "type": "drill",
+          "cutDepth": 18.0,
+          "paths": [],
+          "circles": [
+            {
+              "cx": 110.0,
+              "cy": 25.0,
+              "r": 4.0
+            }
+          ]
+        },
+        {
+          "type": "pocket",
+          "cutDepth": 8.0,
+          "paths": [
+            "M20.000,40.000 L20.000,100.000 L80.000,100.000 L80.000,40.000 L20.000,40.000 Z"
+          ],
+          "circles": []
+        }
+      ]
+    }
+  ]
+}

@@ -61,6 +61,10 @@
 <dl>
   <dt>"No exportable geometry found"</dt>
   <dd>The selected bodies have no flat faces to read. Make sure they are extruded flat parts, not curved or sculpted bodies.</dd>
+  <dt>"Has pockets on both faces"</dt>
+  <dd>A router cuts from one side only. The part is laid with the face that has more pockets facing up, and the pockets on the underside aren't cut. The outline and through-holes are still cut. Shown under <b>Bodies</b> before you export.</dd>
+  <dt>"Has sloped walls and pockets on both faces"</dt>
+  <dd>The part's outline can't be traced from below, so it is left out of the export.</dd>
   <dt>"Couldn't reach CloudCut"</dt>
   <dd>Check your internet connection. When asked, you can save the export as JSON files instead and import them in CloudCut later.</dd>
   <dt>Two Send to CloudCut buttons</dt>

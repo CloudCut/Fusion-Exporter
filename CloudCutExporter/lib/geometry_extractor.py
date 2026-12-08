@@ -9,6 +9,7 @@ import adsk.fusion
 import math
 
 from . import utils
+from . import two_sided
 
 
 # ---------------------------------------------------------------------------
@@ -84,11 +85,14 @@ class ExportOperation:
 
 class ExportComponent:
     """A named component containing operations."""
-    def __init__(self, name, guid, operations=None, bbox=None):
+    def __init__(self, name, guid, operations=None, bbox=None, warnings=None):
         self.name = name
         self.guid = guid
         self.operations = operations or []  # list[ExportOperation]
         self.bbox = bbox  # (min_x, min_y, max_x, max_y) in cm or None
+        # [{'code', 'message'}]: e.g. 'underside' (pockets on the bed face,
+        # not cut). Exported as the component's 'warnings' when present.
+        self.warnings = warnings or []
 
     def __repr__(self):
         return 'ExportComponent({}, ops={})'.format(
@@ -103,6 +107,10 @@ _LEVEL_TOL = 1e-4
 _NORMAL_TOL = 0.9999
 
 
+class NotASheetPart(Exception):
+    """A body that can't be cut from a sheet; the message says why."""
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -115,7 +123,7 @@ def get_body_thickness(body):
     return result['thickness_cm']
 
 
-def extract_from_bodies(bodies):
+def extract_from_bodies(bodies, skipped=None):
     """Extract geometry from a list of BRepBody objects.
 
     Material thickness is auto-detected per body from the distance
@@ -123,6 +131,8 @@ def extract_from_bodies(bodies):
 
     Args:
         bodies: list of adsk.fusion.BRepBody
+        skipped: optional list; (name, reason) is appended for each body
+            that can't be cut from a sheet
 
     Returns:
         list of ExportComponent
@@ -130,11 +140,39 @@ def extract_from_bodies(bodies):
     components = []
 
     for body in bodies:
-        comp = _extract_body(body)
+        try:
+            comp = _extract_body(body)
+        except NotASheetPart as e:
+            name = _body_name(body)
+            utils.log('  Skipped {}: {}'.format(name, e))
+            if skipped is not None:
+                skipped.append((name, str(e)))
+            continue
         if comp and comp.operations:
             components.append(comp)
 
     return components
+
+
+def _body_name(body):
+    return body.name if body.name else body.parentComponent.name
+
+
+def part_notes(body):
+    """What to tell the user about a body before export: a list of messages.
+
+    Only parts with pockets on both faces have anything to say: their
+    underside pockets won't be cut, or (sloped walls) the part can't be
+    exported at all. Other bodies are only classified, which is cheap.
+    """
+    result = _classify_faces(body)
+    if result is None or not result['underside_faces']:
+        return []
+    try:
+        comp = _extract_body(body)
+    except NotASheetPart as e:
+        return ["{}. It's left out of the export.".format(e)]
+    return [w['message'] for w in comp.warnings] if comp else []
 
 
 # ---------------------------------------------------------------------------
@@ -144,7 +182,7 @@ def extract_from_bodies(bodies):
 def _extract_body(body):
     """Extract geometry from a single BRepBody."""
     parent_comp = body.parentComponent
-    name = body.name if body.name else parent_comp.name
+    name = _body_name(body)
 
     guid = ''
     try:
@@ -165,36 +203,51 @@ def _extract_body(body):
     thickness_cm = result['thickness_cm']
     pocket_faces = result['pocket_faces']
     sheet_normal = result['sheet_normal']
+    underside_faces = result['underside_faces']
 
     utils.log('  Sheet normal: ({:.4f}, {:.4f}, {:.4f})'.format(
         sheet_normal[0], sheet_normal[1], sheet_normal[2]))
     utils.log('  Thickness: {:.4f} cm'.format(thickness_cm))
     utils.log('  Through-hole faces: {}'.format(len(through_hole_faces)))
     utils.log('  Pocket face groups: {}'.format(len(pocket_faces)))
+    utils.log('  Underside pocket faces (not cut): {}'.format(len(underside_faces)))
 
-    # Build a consistent projection frame from the profile face
+    # Build a consistent projection frame from the profile face, drawn as
+    # seen from the tool side (see _build_face_axes)
     prof_plane = profile_face.geometry
-    u_axis, v_axis = _build_face_axes(prof_plane)
+    u_axis, v_axis = _build_face_axes(result['frame_normal'])
     proj_origin = prof_plane.origin
 
     # Collect operations
     operations_map = {}  # key: (op_type, depth_cm) -> list of contours
+    warnings = []
 
-    # OUTER PROFILE: from the profile face's outer loop.
-    # This is the single intact face whose outer loop is the true part
-    # boundary. (The opposite side can be split into multiple faces when
-    # pockets at different depths intersect.)
-    _extract_outer_profile(profile_face, thickness_cm, operations_map,
-                           proj_origin, u_axis, v_axis)
-
-    # THROUGH-HOLES: from all through-hole faces' inner loops.
-    # Inner loops on the opposite side are through-holes (circles = drill,
-    # non-circular = profile cut-through).
-    for bf in through_hole_faces:
-        _extract_through_holes(bf['face'], thickness_cm, operations_map,
+    if underside_faces:
+        # Pockets on both faces. The underside ones aren't cut, and the bed
+        # face has their openings in it: tracing it would cut them through,
+        # and an underside dado or rabbet would notch or split the outline.
+        # The outline and through-holes come instead from the part's whole
+        # footprint seen from the bed: the bed faces with the underside
+        # pocket floors filled in.
+        _extract_footprint(through_hole_faces + underside_faces, thickness_cm,
+                           operations_map, proj_origin, u_axis, v_axis)
+        warnings.append(two_sided.underside_warning(len(underside_faces)))
+    else:
+        # OUTER PROFILE: from the profile face's outer loop.
+        # This is the single intact face whose outer loop is the true part
+        # boundary. (The opposite side can be split into multiple faces when
+        # pockets at different depths intersect.)
+        _extract_outer_profile(profile_face, thickness_cm, operations_map,
                                proj_origin, u_axis, v_axis)
 
-    # POCKETS: from intermediate-level faces
+        # THROUGH-HOLES: from all through-hole faces' inner loops.
+        # Inner loops on the opposite side are through-holes (circles = drill,
+        # non-circular = profile cut-through).
+        for bf in through_hole_faces:
+            _extract_through_holes(bf['face'], thickness_cm, operations_map,
+                                   proj_origin, u_axis, v_axis)
+
+    # POCKETS: from intermediate-level faces that open toward the tool
     for pocket_depth_cm, faces in pocket_faces:
         _extract_pocket_contours(faces, pocket_depth_cm, operations_map,
                                  proj_origin, u_axis, v_axis)
@@ -206,7 +259,7 @@ def _extract_body(body):
 
     bbox = _compute_component_bbox(operations)
 
-    return ExportComponent(name, guid, operations, bbox)
+    return ExportComponent(name, guid, operations, bbox, warnings)
 
 
 def _classify_faces(body):
@@ -225,8 +278,13 @@ def _classify_faces(body):
             'profile_face': BRepFace for outer profile (single intact face)
             'through_hole_faces': list of face_dicts for through-hole detection
             'thickness_cm': material thickness in cm
-            'pocket_faces': list of (depth_cm, [face_dicts]) tuples
+            'pocket_faces': list of (depth_cm, [face_dicts]) tuples, the
+                pockets cut from the machining top
+            'underside_faces': face_dicts of pocket floors that open toward
+                the bed (pockets on both faces): not cut
             'sheet_normal': (x, y, z) tuple of the sheet's normal direction
+            'frame_normal': (x, y, z) normal of the 2D projection frame,
+                pointing from the bed toward the tool
         Returns None if no suitable planar faces found.
     """
     # Collect all planar faces
@@ -284,12 +342,19 @@ def _classify_faces(body):
     if thickness_cm < _LEVEL_TOL:
         # All faces at same level — flat body, no thickness
         largest = max(sheet_faces, key=lambda f: f['area'])
+        # No tool side to speak of: keep the frame this always had (the
+        # face's own plane, any horizontal face drawn as seen from +Z).
+        flat_normal = largest['normal']
+        if abs(flat_normal[2]) > 0.9 and flat_normal[2] < 0:
+            flat_normal = (-flat_normal[0], -flat_normal[1], -flat_normal[2])
         return {
             'profile_face': largest['face'],
             'through_hole_faces': [],
             'thickness_cm': 0,
             'pocket_faces': [],
+            'underside_faces': [],
             'sheet_normal': sheet_normal,
+            'frame_normal': flat_normal,
         }
 
     high_candidates = []
@@ -304,36 +369,25 @@ def _classify_faces(body):
         else:
             pocket_face_list.extend([(level, f) for f in faces])
 
-    # Determine which side the pockets open from using pocket face outward normals.
-    # The outward normal of a pocket bottom face points into the pocket cavity
-    # (toward the pocket opening = the machining top of the sheet).
-    # If the dot product of the pocket face outward normal with the sheet normal
-    # is negative, pockets open toward the low-projection side (low = machining top).
-    # If positive, pockets open toward the high-projection side (high = machining top).
-    pockets_open_toward_high = True  # default
+    # Which face goes up. Pockets open toward the tool, so the face they open
+    # from goes up. A part with pockets on both faces is laid with the busier
+    # face up (more pocket floors, then more pocket area); the pockets on the
+    # underside can't be reached and aren't cut (the part gets a warning).
+    # Never cut a pocket from the wrong side: its depth would be wrong.
+    toward_high, toward_low, pockets_open_toward_high = _pocket_sides(
+        pocket_face_list, sheet_normal)
     if pocket_face_list:
-        dot_sum = 0.0
-        for _, pf in pocket_face_list:
-            face_obj = pf['face']
-            fn = pf['normal']
-            # Determine the outward normal (face normal, accounting for isParamReversed)
-            if face_obj.isParamReversed:
-                outward = (-fn[0], -fn[1], -fn[2])
-            else:
-                outward = fn
-            dot_sum += (outward[0] * sheet_normal[0] +
-                        outward[1] * sheet_normal[1] +
-                        outward[2] * sheet_normal[2])
-        pockets_open_toward_high = dot_sum > 0
-        utils.log('  Pocket normal dot sum: {:.4f} → pockets open toward {} level'.format(
-            dot_sum, 'high' if pockets_open_toward_high else 'low'))
+        utils.log('  Pockets: {} open toward high, {} toward low → machining from {} side'.format(
+            len(toward_high), len(toward_low), 'high' if pockets_open_toward_high else 'low'))
 
     # The machining top is the side the pockets open toward.
     # Pocket depth is measured from the machining top level.
     if pockets_open_toward_high:
         machining_top_level = highest
+        machined, underside = toward_high, toward_low
     else:
         machining_top_level = lowest
+        machined, underside = toward_low, toward_high
 
     utils.log('  Machining top level: {:.4f}'.format(machining_top_level))
 
@@ -344,6 +398,7 @@ def _classify_faces(body):
     # part edge. Its inner loops are true through-holes.
     # The machining-top face's outer loop can be distorted by edge pockets,
     # and its inner loops mix pocket openings with through-holes.
+    # (Not so when there are underside pockets: see _extract_body.)
     if pockets_open_toward_high:
         machining_top_candidates = high_candidates
         bottom_candidates = low_candidates
@@ -360,9 +415,9 @@ def _classify_faces(body):
               'machining-top has {} faces'.format(
                   len(bottom_candidates), len(machining_top_candidates)))
 
-    # Group pocket faces by level
+    # Group the machined pocket faces by level
     pocket_groups = {}
-    for level, f in pocket_face_list:
+    for level, f in machined:
         # Find matching bucket
         matched = False
         for existing_level in list(pocket_groups.keys()):
@@ -385,13 +440,44 @@ def _classify_faces(body):
     # Sort by depth ascending (shallowest first)
     pocket_faces.sort(key=lambda x: x[0])
 
+    # The projection frame looks from the tool side: its normal points from
+    # the bed into the material, toward the machining top.
+    if pockets_open_toward_high:
+        frame_normal = sheet_normal
+    else:
+        frame_normal = (-sheet_normal[0], -sheet_normal[1], -sheet_normal[2])
+
     return {
         'profile_face': profile_face,
         'through_hole_faces': through_hole_faces,
         'thickness_cm': thickness_cm,
         'pocket_faces': pocket_faces,
+        'underside_faces': [f for _, f in underside],
         'sheet_normal': sheet_normal,
+        'frame_normal': frame_normal,
     }
+
+
+def _outward_normal(face_dict):
+    """A planar face's normal pointing out of the material (into a pocket)."""
+    fn = face_dict['normal']
+    if face_dict['face'].isParamReversed:
+        return (-fn[0], -fn[1], -fn[2])
+    return fn
+
+
+def _pocket_sides(pocket_face_list, sheet_normal):
+    """Split (level, face_dict) pocket floors by the side they open toward.
+
+    Returns (toward_high, toward_low, top_is_high). With no pockets the high
+    side is the top, as it always was.
+    """
+    toward_high, toward_low = two_sided.split_pockets_by_side(
+        pocket_face_list, sheet_normal, lambda item: _outward_normal(item[1]))
+    top_is_high = two_sided.machining_top_is_high(
+        len(toward_high), sum(f['area'] for _, f in toward_high),
+        len(toward_low), sum(f['area'] for _, f in toward_low))
+    return toward_high, toward_low, top_is_high
 
 
 def _group_faces_by_normal(planar_faces):
@@ -550,6 +636,60 @@ def _extract_pocket_contours(face_dicts, pocket_depth_cm, operations_map,
             operations_map[key].append(contour)
 
 
+def _extract_footprint(face_dicts, thickness_cm, operations_map,
+                       proj_origin, u_axis, v_axis):
+    """Outline and through-holes of a part with pockets on both faces.
+
+    face_dicts are the faces seen from the bed: the bed-level faces and the
+    underside pocket floors. Merged (two_sided.footprint_loops), their outer
+    boundary is the outline and their holes are the real through-holes.
+    Raises NotASheetPart when they don't merge into one clean region (walls
+    that aren't square to the sheet).
+    """
+    tiles = []
+    for fd in face_dicts:
+        tile = []
+        for loop in fd['face'].loops:
+            contour = _extract_loop(loop, proj_origin, u_axis, v_axis)
+            if contour is not None:
+                tile.append((loop.isOuter, [_segment_tuple(seg) for seg in contour.segments]))
+        tiles.append(tile)
+
+    try:
+        loops = two_sided.footprint_loops(tiles, _LEVEL_TOL)
+    except two_sided.FootprintError as e:
+        utils.log('  Footprint failed: {}'.format(e))
+        raise NotASheetPart(two_sided.SLOPED_TWO_SIDED)
+
+    for i, loop in enumerate(loops):
+        contour = ExportContour([_tuple_segment(t) for t in loop], is_closed=True,
+                                is_outer=(i == 0))
+        if i > 0 and _is_full_circle_contour(contour):
+            op_type = 'drill'
+        else:
+            op_type = 'profile'
+        operations_map.setdefault((op_type, thickness_cm), []).append(contour)
+
+
+def _segment_tuple(seg):
+    """PathSegment -> two_sided segment tuple."""
+    if isinstance(seg, LineSeg):
+        return ('line', seg.start, seg.end)
+    if isinstance(seg, ArcSeg):
+        return ('arc', seg.start, seg.end, seg.center, seg.radius,
+                seg.clockwise, seg.large_arc)
+    return ('circle', seg.center, seg.radius)
+
+
+def _tuple_segment(t):
+    """two_sided segment tuple -> PathSegment."""
+    if t[0] == 'line':
+        return LineSeg(t[1], t[2])
+    if t[0] == 'arc':
+        return ArcSeg(t[1], t[2], t[3], t[4], t[5], t[6])
+    return CircleSeg(t[1], t[2])
+
+
 # ---------------------------------------------------------------------------
 # Loop and edge conversion
 # ---------------------------------------------------------------------------
@@ -698,37 +838,43 @@ def _tessellate_edge(edge, is_opposed, origin, u_axis, v_axis):
 # Projection and coordinate helpers
 # ---------------------------------------------------------------------------
 
-def _build_face_axes(plane):
-    """Build an orthonormal U/V coordinate frame from a Plane.
+def _build_face_axes(normal):
+    """Build an orthonormal U/V coordinate frame looking down `normal`.
+
+    `normal` is an (x, y, z) tuple pointing from the bed toward the tool
+    (into the material from the bed face), so every part is drawn as seen
+    from the tool side. Building it from the profile face's plane instead
+    would let the same part come out mirrored depending on which way up it
+    was modelled, or which way Fusion parameterized the face.
 
     V is negated so that the projection outputs SVG-compatible Y-down
-    coordinates directly.  Fusion's Y-up (or the face's "physical up")
-    maps to negative V, which means small SVG-Y = top of the workpiece.
+    coordinates directly: looking down the normal, U points right and V
+    points down.
 
-    For horizontal faces (normal along Z): U = +X, V = -Y.
-    For non-horizontal faces: general orthonormal frame with V negated.
+    For horizontal frames looking down -Z (the usual, Z-up part): U = +X,
+    V = -Y. Looking up +Z (a part modelled upside down): U = +X, V = +Y.
+    Otherwise: a general orthonormal frame with V negated.
     """
-    normal = plane.normal
+    nx, ny, nz = normal
 
-    if abs(normal.z) > 0.9:
-        u = adsk.core.Vector3D.create(1, 0, 0)
-        v = adsk.core.Vector3D.create(0, -1, 0)
+    if abs(nz) > 0.9:
+        if nz > 0:
+            u = adsk.core.Vector3D.create(1, 0, 0)
+            v = adsk.core.Vector3D.create(0, -1, 0)
+        else:
+            u = adsk.core.Vector3D.create(1, 0, 0)
+            v = adsk.core.Vector3D.create(0, 1, 0)
         return u, v
 
-    ref = adsk.core.Vector3D.create(0, 0, 1)
-
-    u = adsk.core.Vector3D.create(
-        ref.y * normal.z - ref.z * normal.y,
-        ref.z * normal.x - ref.x * normal.z,
-        ref.x * normal.y - ref.y * normal.x
-    )
+    # u = Z x normal
+    u = adsk.core.Vector3D.create(-ny, nx, 0)
     u.normalize()
 
     # Compute normal × u, then negate for SVG Y-down convention
     v = adsk.core.Vector3D.create(
-        -(normal.y * u.z - normal.z * u.y),
-        -(normal.z * u.x - normal.x * u.z),
-        -(normal.x * u.y - normal.y * u.x)
+        -(ny * u.z - nz * u.y),
+        -(nz * u.x - nx * u.z),
+        -(nx * u.y - ny * u.x)
     )
     v.normalize()
 
@@ -1018,29 +1164,21 @@ def dump_debug_report(bodies, file_path):
                     pocket_list.extend([(level, f) for f in group])
 
             machining_top_level = highest_h  # default
+            pockets_open_high = True  # default
+            underside_ids = set()
             if pocket_list and thickness > _LEVEL_TOL:
-                dot_sum = 0.0
-                for _, pf in pocket_list:
-                    face_obj = pf['face']
-                    fn = pf['normal']
-                    if face_obj.isParamReversed:
-                        outward = (-fn[0], -fn[1], -fn[2])
-                    else:
-                        outward = fn
-                    dot_sum += (outward[0] * sn[0] +
-                                outward[1] * sn[1] +
-                                outward[2] * sn[2])
-                pockets_open_toward_high = dot_sum > 0
-                machining_top_level = highest_h if pockets_open_toward_high else lowest_h
-                lines.append('  Pocket normal dot sum: {:.4f} → pockets open toward {} level'.format(
-                    dot_sum, 'high' if pockets_open_toward_high else 'low'))
+                toward_high, toward_low, pockets_open_high = _pocket_sides(pocket_list, sn)
+                machining_top_level = highest_h if pockets_open_high else lowest_h
+                underside = toward_low if pockets_open_high else toward_high
+                underside_ids = set(id(f) for _, f in underside)
+                lines.append('  Pocket floors: {} open toward high, {} toward low '
+                             '→ machining from the {} side; {} underside pocket(s) not cut'.format(
+                                 len(toward_high), len(toward_low),
+                                 'high' if pockets_open_high else 'low', len(underside)))
 
             lines.append('  Machining top level: {:.6f}'.format(machining_top_level))
 
             # Profile face selection (matches _classify_faces logic)
-            pockets_open_high = True  # default
-            if pocket_list and thickness > _LEVEL_TOL:
-                pockets_open_high = pockets_open_toward_high
             if pockets_open_high:
                 mt_faces = high_faces
                 bt_faces = low_faces
@@ -1063,9 +1201,15 @@ def dump_debug_report(bodies, file_path):
 
                 if thickness > _LEVEL_TOL and abs(level - highest_h) > _LEVEL_TOL and abs(level - lowest_h) > _LEVEL_TOL:
                     depth = abs(machining_top_level - level)
-                    label = ' <-- POCKET (depth={:.4f} cm = {:.4f} mm = {:.6f} in)'.format(
-                        depth, depth * 10, depth / 2.54
-                    )
+                    cut = [f.get('idx', '?') for f in group if id(f) not in underside_ids]
+                    not_cut = [f.get('idx', '?') for f in group if id(f) in underside_ids]
+                    label = ''
+                    if cut:
+                        label += ' <-- POCKET {} (depth={:.4f} cm = {:.4f} mm = {:.6f} in)'.format(
+                            cut, depth, depth * 10, depth / 2.54
+                        )
+                    if not_cut:
+                        label += ' <-- UNDERSIDE POCKET {} (not cut)'.format(not_cut)
 
                 # Add machining-top / bottom annotation
                 if abs(level - machining_top_level) < _LEVEL_TOL:

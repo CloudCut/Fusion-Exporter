@@ -92,6 +92,13 @@ def build_json(components, output_unit, stock_thickness_cm=0):
 
             comp_obj['operations'].append(op_obj)
 
+        # [{code, message}], as the STEP Converter reports them. Additive:
+        # only present when there's something to say.
+        warnings = getattr(comp, 'warnings', None)
+        if warnings:
+            comp_obj['warnings'] = [{'code': w['code'], 'message': w['message']}
+                                    for w in warnings]
+
         doc['components'].append(comp_obj)
 
     return json.dumps(doc, indent=2)
